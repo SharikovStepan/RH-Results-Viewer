@@ -2,12 +2,12 @@ import { Redis } from "@upstash/redis";
 
 const redis = Redis.fromEnv();
 
-const RATE_LIMIT = 60; // чанков может быть много
+const RATE_LIMIT = 120; // чанков может быть много — поднимаем лимит
 const WINDOW_SEC = 60;
 const HOURS = 6;
 const STOP_LIVE_TIME = HOURS * 60 * 60 * 1000;
 
-const SKELETON_TTL = 600;
+const SKELETON_TTL = 600; // 10 минут
 const CHUNK_TTL = 600;
 
 function setCorsHeaders(res) {
@@ -29,6 +29,7 @@ export default async function handler(req, res) {
   }
 
   try {
+    // 1) Rate limiting по IP
     const userIP = req.headers["x-forwarded-for"] || req.socket.remoteAddress;
     const rateKey = `rate_limit:${userIP}`;
     const cnt = await redis.incr(rateKey);
@@ -41,13 +42,17 @@ export default async function handler(req, res) {
 
     const body = req.body;
     if (!body.uuid) {
-      return res.status(400).json({ status: "error", message: "event_uuid is required" });
+      return res
+        .status(400)
+        .json({ status: "error", message: "event_uuid is required" });
     }
 
-    // ---------- meta ----------
+    // ---------- Шаг 1: meta ----------
     if (body.stage === "meta") {
       if (!body.data) {
-        return res.status(400).json({ status: "error", message: "data is required" });
+        return res
+          .status(400)
+          .json({ status: "error", message: "data is required" });
       }
 
       const existing = await redis.get(body.uuid);
@@ -79,14 +84,21 @@ export default async function handler(req, res) {
       });
     }
 
-    // ---------- results (по чанкам, куски объекта) ----------
+    // ---------- Шаг 2: results (по чанкам, { path, value }) ----------
     if (body.stage === "results") {
       const part = body.resultsPart;
-      if (!part || typeof part !== "object" || Array.isArray(part)) {
-        return res
-          .status(400)
-          .json({ status: "error", message: "resultsPart must be an object" });
+      if (
+        !part ||
+        typeof part !== "object" ||
+        !Array.isArray(part.path) ||
+        !("value" in part)
+      ) {
+        return res.status(400).json({
+          status: "error",
+          message: "resultsPart must be { path: Array, value: any }",
+        });
       }
+
       const chunkIndex = Number(body.chunkIndex);
       const totalChunks = Number(body.totalChunks);
       if (
@@ -119,12 +131,14 @@ export default async function handler(req, res) {
         return res.status(403).json({ success: false, message: "Wrong key!" });
       }
 
+      // Сохраняем чанк
       await redis.set(
         `results:${body.uuid}:chunk:${chunkIndex}`,
         JSON.stringify(part),
         { ex: CHUNK_TTL }
       );
 
+      // Проверяем, все ли чанки на месте
       const keys = Array.from(
         { length: totalChunks },
         (_, i) => `results:${body.uuid}:chunk:${i}`
@@ -140,34 +154,14 @@ export default async function handler(req, res) {
         });
       }
 
-      // Склеиваем куски в исходный объект results
+      // Все чанки на месте — собираем объект по путям
       const parts = chunkVals.map((c) =>
         typeof c === "string" ? JSON.parse(c) : c
       );
 
       const mergedResults = {};
       for (const p of parts) {
-        for (const key of Object.keys(p)) {
-          if (key === "heats") {
-            // heats склеиваем по heat_id
-            mergedResults.heats = {
-              ...(mergedResults.heats || {}),
-              ...(p.heats || {}),
-            };
-          } else if (
-            p[key] &&
-            typeof p[key] === "object" &&
-            !Array.isArray(p[key]) &&
-            mergedResults[key] &&
-            typeof mergedResults[key] === "object" &&
-            !Array.isArray(mergedResults[key])
-          ) {
-            // на случай, если один и тот же объектный ключ пришёл частями
-            mergedResults[key] = { ...mergedResults[key], ...p[key] };
-          } else {
-            mergedResults[key] = p[key];
-          }
-        }
+        setByPath(mergedResults, p.path, p.value);
       }
 
       const fullBody = {
@@ -180,7 +174,7 @@ export default async function handler(req, res) {
         },
       };
 
-      // ---------- существующая логика ----------
+      // ---------- Дальше — существующая логика ----------
       const redisResponse = await redis.get(fullBody.uuid);
       let parsedPrevFile;
 
@@ -196,6 +190,7 @@ export default async function handler(req, res) {
         if (parsedPrevFile.key != fullBody.key) {
           return res.status(403).json({ success: false, message: "Wrong key!" });
         }
+
         if (fullBody.isFinished == true) {
           parsedPrevFile.isFinished = true;
           await redis.set(fullBody.uuid, JSON.stringify(parsedPrevFile));
@@ -205,6 +200,7 @@ export default async function handler(req, res) {
             .status(200)
             .json({ status: "success", message: "finished success" });
         }
+
         if (Date.now() - parsedPrevFile.data.lastUpdate > STOP_LIVE_TIME) {
           return res.status(410).json({
             status: "error",
@@ -217,6 +213,7 @@ export default async function handler(req, res) {
 
       await redis.set(fullBody.uuid, JSON.stringify(fullBody));
       console.log("body.data", fullBody.data);
+
       await updateFILES(fullBody.data, fullBody.uuid, false);
 
       await cleanupTemporary(fullBody.uuid, totalChunks);
@@ -227,10 +224,11 @@ export default async function handler(req, res) {
       });
     }
 
-    // ---------- обратная совместимость ----------
+    // ---------- Обратная совместимость: старый формат (всё в одном запросе) ----------
     if (!body.stage) {
       const redisResponse = await redis.get(body.uuid);
       let parsedPrevFile;
+
       if (redisResponse) {
         try {
           parsedPrevFile =
@@ -260,12 +258,15 @@ export default async function handler(req, res) {
           });
         }
       }
+
       await redis.set(body.uuid, JSON.stringify(body));
       console.log("body.data", body.data);
       await updateFILES(body.data, body.uuid, false);
-      return res
-        .status(200)
-        .json({ status: "success", message: "results export SUCCESSFUL!" });
+
+      return res.status(200).json({
+        status: "success",
+        message: "results export SUCCESSFUL!",
+      });
     }
 
     return res.status(400).json({ status: "error", message: "unknown stage" });
@@ -273,6 +274,20 @@ export default async function handler(req, res) {
     console.error(err);
     return res.status(500).json({ status: "error", message: err.message });
   }
+}
+
+function setByPath(root, path, value) {
+  let cur = root;
+  for (let i = 0; i < path.length - 1; i++) {
+    const key = path[i];
+    const nextKey = path[i + 1];
+    if (cur[key] === undefined) {
+      cur[key] = typeof nextKey === "number" ? [] : {};
+    }
+    cur = cur[key];
+  }
+  const last = path[path.length - 1];
+  cur[last] = value;
 }
 
 async function cleanupTemporary(uuid, totalChunks) {
@@ -284,12 +299,14 @@ async function cleanupTemporary(uuid, totalChunks) {
 async function updateFILES(resData, fileUuid, isFinished) {
   const filesRaw = await redis.get("FILES");
   let filesList = Array.isArray(filesRaw) ? filesRaw : [];
+
   const meta = {
     eventName: resData.eventName || "Без названия",
     lastUpdate: resData.lastUpdate,
     isFinished,
     eventStart: getEventStartTime(resData.results),
   };
+
   filesList = filesList.filter((entry) => entry.uuid !== fileUuid);
   filesList.push({ uuid: fileUuid, meta });
   await redis.set("FILES", filesList);
@@ -301,7 +318,8 @@ function getEventStartTime(data) {
   if (heatKeys.length === 0) return null;
   const firstHeat = data.heats[heatKeys[0]];
   if (!firstHeat.rounds || firstHeat.rounds.length === 0) return null;
-  return firstHeat.rounds[0].start_time_formatted || null;
+  const firstRound = firstHeat.rounds[0];
+  return firstRound.start_time_formatted || null;
 }
 
 //old work, but large LIMIT

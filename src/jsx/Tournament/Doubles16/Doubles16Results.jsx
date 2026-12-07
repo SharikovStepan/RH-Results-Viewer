@@ -25,11 +25,9 @@ function Doubles16Results({ leaderboardData, getPilotId, activePilotId }) {
 
             <div className="doubles16-results__pilots">
               {leaderboardData.map((pilot, index) => {
-                const place = pilot.doubles16Place;
-
-                const pilotName = pilot.pilotName;
+                const pilotName = pilot.callsign;
                 const pilotId = pilot.id;
-
+                const place = pilot.finalPlace;
                 return (
                   <motion.div
                     onClick={handleClick}

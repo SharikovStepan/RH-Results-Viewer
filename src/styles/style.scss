@@ -6462,6 +6462,8 @@ body {
 		width: 80%;
 		color: $color-grey;
 
+		max-width: 600px;
+
 		@media(max-width:510px) {
 			width: 100%;
 		}

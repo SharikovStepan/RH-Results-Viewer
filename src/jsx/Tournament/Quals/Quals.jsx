@@ -47,11 +47,11 @@ function Quals({ bracketData, leaderboardData, config, getPilotId, activePilotId
           <motion.div key={activeTab} variants={tabVariants} initial="initial" animate="animate" exit="exit" transition={{ duration: 0.22, ease: "easeInOut" }} className="tournament__tab-anim-item">
             {activeTab == "table" &&
               (isMobile ? (
-                <QualsTableVertical getPilotId={getPilotId} activePilotId={activePilotId} bracketData={bracketData} config={config} />
+                <QualsTableVertical getPilotId={getPilotId} activePilotId={activePilotId} bracketData={bracketData} config={config} consecutivesCount={getState('consecutivesCount')} />
               ) : (
-                <QualsTable getPilotId={getPilotId} activePilotId={activePilotId} bracketData={bracketData} config={config} />
+                <QualsTable getPilotId={getPilotId} activePilotId={activePilotId} bracketData={bracketData} config={config} consecutivesCount={getState('consecutivesCount')} />
               ))}
-            {activeTab == "results" && <QualsResults getPilotId={getPilotId} activePilotId={activePilotId} leaderboardData={leaderboardData} config={config} />}
+            {activeTab == "results" && <QualsResults getPilotId={getPilotId} activePilotId={activePilotId} leaderboardData={leaderboardData} config={config} consecutivesCount={getState('consecutivesCount')} />}
           </motion.div>
         </AnimatePresence>
       </div>
